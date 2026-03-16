@@ -587,17 +587,70 @@ async def get_conversation_skills(
 
     Returns:
         JSONResponse: A JSON response containing the list of skills.
+        Returns an empty list if the sandbox is not running.
     """
     try:
-        # Get agent server context (conversation, sandbox, sandbox_spec, agent_server_url)
-        ctx = await _get_agent_server_context(
-            conversation_id,
-            app_conversation_service,
-            sandbox_service,
-            sandbox_spec_service,
+        # Get the conversation info
+        conversation = await app_conversation_service.get_app_conversation(
+            conversation_id
         )
-        if isinstance(ctx, JSONResponse):
-            return ctx
+        if not conversation:
+            return JSONResponse(
+                status_code=status.HTTP_404_NOT_FOUND,
+                content={'error': f'Conversation {conversation_id} not found'},
+            )
+
+        # Get the sandbox info
+        sandbox = await sandbox_service.get_sandbox(conversation.sandbox_id)
+
+        # If sandbox is not running, return empty skills list (not an error)
+        # This handles the case when viewing a closed/stopped conversation
+        if not sandbox or sandbox.status != SandboxStatus.RUNNING:
+            logger.info(
+                f'Sandbox not running for conversation {conversation_id}, '
+                f'returning empty skills list'
+            )
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content={'skills': []},
+            )
+
+        # Get the sandbox spec to find the working directory
+        sandbox_spec = await sandbox_spec_service.get_sandbox_spec(
+            sandbox.sandbox_spec_id
+        )
+        if not sandbox_spec:
+            logger.warning('Sandbox spec not found - using default.')
+            sandbox_spec = await sandbox_spec_service.get_default_sandbox_spec()
+
+        # Get the agent server URL
+        if not sandbox.exposed_urls:
+            logger.info(
+                f'No exposed URLs for conversation {conversation_id}, '
+                f'returning empty skills list'
+            )
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content={'skills': []},
+            )
+
+        agent_server_url = None
+        for exposed_url in sandbox.exposed_urls:
+            if exposed_url.name == AGENT_SERVER:
+                agent_server_url = exposed_url.url
+                break
+
+        if not agent_server_url:
+            logger.info(
+                f'Agent server URL not found for conversation {conversation_id}, '
+                f'returning empty skills list'
+            )
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content={'skills': []},
+            )
+
+        agent_server_url = replace_localhost_hostname_for_docker(agent_server_url)
 
         # Load skills from all sources
         logger.info(f'Loading skills for conversation {conversation_id}')
@@ -606,13 +659,13 @@ async def get_conversation_skills(
         all_skills: list = []
         if isinstance(app_conversation_service, AppConversationServiceBase):
             project_dir = get_project_dir(
-                ctx.sandbox_spec.working_dir, ctx.conversation.selected_repository
+                sandbox_spec.working_dir, conversation.selected_repository
             )
             all_skills = await app_conversation_service.load_and_merge_all_skills(
-                ctx.sandbox,
-                ctx.conversation.selected_repository,
+                sandbox,
+                conversation.selected_repository,
                 project_dir,
-                ctx.agent_server_url,
+                agent_server_url,
             )
 
         logger.info(
